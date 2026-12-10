@@ -1542,7 +1542,7 @@
         <div style="display:flex;gap:10px">
           <div class="form-group" style="flex:1">
             <label id="blq-fecha-label">Fecha</label>
-            <input type="date" id="blq-fecha" style="width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;color:var(--text);font-size:13px;font-family:'DM Sans',sans-serif;outline:none;box-sizing:border-box">
+            <input type="date" id="blq-fecha" onchange="updateBlqForm()" style="width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;color:var(--text);font-size:13px;font-family:'DM Sans',sans-serif;outline:none;box-sizing:border-box">
           </div>
           <div class="form-group" id="blq-fecha-fin-wrap" style="flex:1;display:none">
             <label>Fecha fin</label>
@@ -1558,6 +1558,17 @@
           <div class="form-group" style="flex:1">
             <label>Hora fin</label>
             <input type="time" id="blq-hf" value="12:00" style="width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;color:var(--text);font-size:13px;font-family:'DM Sans',sans-serif;outline:none;box-sizing:border-box">
+          </div>
+        </div>
+
+        <div id="blq-rep-wrap" class="form-group">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;letter-spacing:0">
+            <input type="checkbox" id="blq-semanal" onchange="updateBlqForm()" style="accent-color:var(--alert)">
+            <span>Repetir cada semana <span id="blq-rep-dia" style="color:var(--muted)"></span></span>
+          </label>
+          <div id="blq-rep-hasta-wrap" style="display:none;margin-top:8px">
+            <label>Repetir hasta (vacío = sin fecha fin)</label>
+            <input type="date" id="blq-rep-hasta" style="width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;color:var(--text);font-size:13px;font-family:'DM Sans',sans-serif;outline:none;box-sizing:border-box">
           </div>
         </div>
 
@@ -1876,14 +1887,40 @@ function logout() {
 }
 
 // ─── BLOQUEOS DE AGENDA ──────────────────────────────────────────────
-function getBloqueo(staffId, fecha, hora) {
-  return calBloqueos.find(b => {
-    if(b.staffId !== staffId) return false;
-    const fechaFin = b.fechaFin || b.fecha;
-    if(fecha < b.fecha || fecha > fechaFin) return false;
-    if(b.tipo === 'horas') return hora >= b.hi && hora < b.hf;
-    return true; // dia o semana cubre todo el día
-  });
+const BLQ_DIAS_LARGO = ['domingo','lunes','martes','miércoles','jueves','viernes','sábado'];
+function blqDiaSemana(fecha) { return new Date(fecha + 'T12:00:00').getDay(); }
+
+// ¿El bloqueo b aplica en esta fecha (YYYY-MM-DD)?
+function bloqueoAplicaFecha(b, fecha) {
+  if(!b || !b.fecha || fecha < b.fecha) return false;
+  if(b.semanal) {
+    if(b.fechaFin && fecha > b.fechaFin) return false;
+    return blqDiaSemana(fecha) === blqDiaSemana(b.fecha);
+  }
+  return fecha <= (b.fechaFin || b.fecha);
+}
+
+// ¿El bloqueo b se cruza con el rango [hi, hf) en esa fecha? (hf vacío = solo el slot hi)
+function bloqueoCubre(b, fecha, hi, hf) {
+  if(!bloqueoAplicaFecha(b, fecha)) return false;
+  if(b.tipo !== 'horas') return true; // dia / semana cubre todo el día
+  if(!hf || hf <= hi) return hi >= b.hi && hi < b.hf;
+  return hi < b.hf && hf > b.hi;
+}
+
+function getBloqueo(staffId, fecha, hora, horaFin) {
+  return calBloqueos.find(b => String(b.staffId) === String(staffId) && bloqueoCubre(b, fecha, hora, horaFin));
+}
+
+function describeBloqueo(b) {
+  const horas = b.tipo === 'horas' ? `${b.hi}–${b.hf}` : 'Día completo';
+  if(b.semanal) {
+    const dia = BLQ_DIAS_LARGO[blqDiaSemana(b.fecha)];
+    return `Cada ${dia} · ${horas} · desde ${b.fecha}${b.fechaFin ? ' hasta ' + b.fechaFin : ''}`;
+  }
+  if(b.tipo === 'horas') return `${b.fecha} · ${horas}`;
+  if(b.tipo === 'dia') return `${b.fecha} · Día completo`;
+  return `${b.fecha} → ${b.fechaFin}`;
 }
 
 function openBloquearAgenda() {
@@ -1901,6 +1938,8 @@ function openBloquearAgenda() {
   if(ff) ff.value = today;
   // Reset tipo a horas
   document.querySelectorAll('input[name="blq-tipo"]').forEach(r => { r.checked = r.value === 'horas'; });
+  const sem = document.getElementById('blq-semanal'); if(sem) sem.checked = false;
+  const rh = document.getElementById('blq-rep-hasta'); if(rh) rh.value = '';
   updateBlqForm();
   renderBloqueosList();
   document.getElementById('modal-bloquear').classList.add('open');
@@ -1914,6 +1953,17 @@ function updateBlqForm() {
   if(horasWrap)    horasWrap.style.display    = tipo === 'horas'  ? 'flex' : 'none';
   if(fechaFinWrap) fechaFinWrap.style.display = tipo === 'semana' ? '' : 'none';
   if(fechaLabel)   fechaLabel.textContent     = tipo === 'semana' ? 'Fecha inicio' : 'Fecha';
+  // Repetición semanal: solo para "Por horas" y "Día completo"
+  const repWrap   = document.getElementById('blq-rep-wrap');
+  const semanal   = document.getElementById('blq-semanal');
+  const hastaWrap = document.getElementById('blq-rep-hasta-wrap');
+  const repDia    = document.getElementById('blq-rep-dia');
+  if(repWrap) repWrap.style.display = tipo === 'semana' ? 'none' : '';
+  if(tipo === 'semana' && semanal) semanal.checked = false;
+  const fecha = document.getElementById('blq-fecha')?.value;
+  if(repDia) repDia.textContent = fecha ? `(todos los ${BLQ_DIAS_LARGO[blqDiaSemana(fecha)]})` : '';
+  if(hastaWrap) hastaWrap.style.display = semanal && semanal.checked ? '' : 'none';
+  if(fechaLabel && semanal && semanal.checked) fechaLabel.textContent = 'Desde';
 }
 
 async function saveBloqueo() {
@@ -1924,18 +1974,22 @@ async function saveBloqueo() {
   const hi      = document.getElementById('blq-hi')?.value;
   const hf      = document.getElementById('blq-hf')?.value;
   const motivo  = document.getElementById('blq-motivo')?.value.trim();
+  const semanal = tipo !== 'semana' && !!document.getElementById('blq-semanal')?.checked;
+  const repHasta = semanal ? (document.getElementById('blq-rep-hasta')?.value || '') : '';
 
   if(!staffId || !fecha) { showToast('Selecciona profesional y fecha','⚠'); return; }
   if(tipo === 'horas' && (!hi || !hf || hi >= hf)) { showToast('Hora inicio debe ser menor a hora fin','⚠'); return; }
   if(tipo === 'semana' && fechaFin < fecha) { showToast('Fecha fin debe ser mayor a fecha inicio','⚠'); return; }
+  if(semanal && repHasta && repHasta < fecha) { showToast('"Repetir hasta" debe ser posterior a la fecha de inicio','⚠'); return; }
 
-  const blq = { staffId, tipo, fecha, fechaFin: fechaFin || fecha, motivo: motivo || '' };
+  const blq = { staffId, tipo, fecha, fechaFin: semanal ? repHasta : (fechaFin || fecha), motivo: motivo || '',
+                semanal, creadoPor: currentUser?.email || '', creadoEn: new Date().toISOString() };
   if(tipo === 'horas') { blq.hi = hi; blq.hf = hf; }
 
   try {
     await db.collection('bloqueos').add(blq);
     const staff = getAllStaff().find(s => s.id === staffId);
-    const label = tipo === 'horas' ? `${hi}–${hf}` : tipo === 'dia' ? 'día completo' : `${fecha} → ${fechaFin}`;
+    const label = describeBloqueo(blq);
     showToast(`Agenda bloqueada: ${staff?.nombre} · ${label}`, '🔒');
     document.getElementById('blq-motivo').value = '';
     renderBloqueosList();
@@ -1944,6 +1998,7 @@ async function saveBloqueo() {
 }
 
 async function deleteBloqueo(docId) {
+  if(!isAdmin) { showToast('Solo un admin puede quitar bloqueos','🚫'); return; }
   try {
     await db.collection('bloqueos').doc(docId).delete();
     showToast('Bloqueo eliminado', '🔓');
@@ -1965,11 +2020,8 @@ function renderBloqueosList() {
     const staff = getAllStaff().find(s => s.id === b.staffId);
     const nombre = staff ? staff.nombre : b.staffId;
     const color  = staff ? staff.color : 'var(--alert)';
-    const vencido = (b.fechaFin || b.fecha) < today;
-    let rango = '';
-    if(b.tipo === 'horas')  rango = `${b.fecha} · ${b.hi}–${b.hf}`;
-    else if(b.tipo === 'dia') rango = b.fecha + ' · Día completo';
-    else rango = `${b.fecha} → ${b.fechaFin}`;
+    const vencido = b.semanal ? (!!b.fechaFin && b.fechaFin < today) : (b.fechaFin || b.fecha) < today;
+    const rango = describeBloqueo(b);
     return `<div style="display:flex;align-items:center;gap:10px;padding:10px 12px;background:var(--surface2);border-radius:8px;margin-bottom:6px;border-left:3px solid ${color};opacity:${vencido?0.5:1}">
       <div style="flex:1;min-width:0">
         <div style="font-size:12px;font-weight:600;color:${color}">${nombre}</div>
@@ -1977,7 +2029,7 @@ function renderBloqueosList() {
         ${b.motivo ? `<div style="font-size:11px;color:var(--muted)">${b.motivo}</div>` : ''}
         ${vencido ? '<div style="font-size:10px;color:var(--muted)">Vencido</div>' : ''}
       </div>
-      <button onclick="deleteBloqueo('${b._docId}')" style="background:rgba(255,107,107,0.1);color:var(--alert);border:1px solid rgba(255,107,107,0.25);border-radius:6px;padding:4px 10px;font-size:11px;cursor:pointer;font-family:'DM Sans',sans-serif;white-space:nowrap">🔓 Quitar</button>
+      <button class="admin-only" onclick="deleteBloqueo('${b._docId}')" style="display:${isAdmin?'':'none'};background:rgba(255,107,107,0.1);color:var(--alert);border:1px solid rgba(255,107,107,0.25);border-radius:6px;padding:4px 10px;font-size:11px;cursor:pointer;font-family:'DM Sans',sans-serif;white-space:nowrap">🔓 Quitar</button>
     </div>`;
   }).join('');
 }
@@ -4510,8 +4562,8 @@ function renderCalendar(){
       if(blq){
         const motivoTxt=blq.motivo?` — ${blq.motivo}`:'';
         const blqClick=isAdmin
-          ?`if(confirm('¿Desbloquear este horario?\\n${s.nombre} · ${t}${blq.motivo?' — '+blq.motivo:''}'))deleteBloqueo('${blq._docId}')`
-          :`showToast('🔒 Bloqueado${motivoTxt}','🚫')`;
+          ?`if(confirm('¿Quitar este bloqueo completo?\\n${s.nombre} · ${describeBloqueo(blq).replace(/'/g,'')}${blq.motivo?' — '+blq.motivo.replace(/'/g,''):''}'))deleteBloqueo('${blq._docId}')`
+          :`showToast('🔒 Bloqueado${motivoTxt.replace(/'/g,'')}','🚫')`;
         return`<div style="border-right:1px solid var(--border);min-height:${dsh?36:52}px;background:repeating-linear-gradient(45deg,rgba(255,107,107,0.06),rgba(255,107,107,0.06) 4px,transparent 4px,transparent 10px);cursor:${isAdmin?'pointer':'not-allowed'};position:relative;" onclick="${blqClick}" title="${isAdmin?'Click para desbloquear':'Bloqueado'+motivoTxt}">
           <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center"><span style="font-size:9px;color:var(--alert);opacity:0.6">${isAdmin?'🔓':'🔒'}</span></div>
         </div>`;
@@ -4602,13 +4654,11 @@ function renderWeekCalendar(){
       ${weekDays.map(ds=>{
         const isToday=ds===today;
         const cits=calCitas.filter(c=>c.fecha===ds&&c.hi>=t&&c.hi<nh);
-        // Bloqueo manual en vista semana (cualquier profesional bloqueado ese día/hora)
-        const blqWeek=calBloqueos.find(b=>{
-          const fechaFin=b.fechaFin||b.fecha;
-          if(ds<b.fecha||ds>fechaFin) return false;
-          if(b.tipo==='horas') return t>=b.hi&&t<b.hf;
-          return true;
-        });
+        // Bloqueo manual en vista semana: solo se tapa la celda si TODOS los profesionales visibles están bloqueados
+        const weekStaff=calStaffFilter?getAllStaff().filter(s=>s.id===calStaffFilter):getAllStaff();
+        const blqsSlot=weekStaff.map(s=>getBloqueo(s.id,ds,t)).filter(Boolean);
+        const blqWeek=weekStaff.length&&blqsSlot.length===weekStaff.length?blqsSlot[0]:null;
+        const blqTags=blqsSlot.map(b=>{const bs=getAllStaff().find(s=>s.id===b.staffId);return bs?`<div style="font-size:9px;color:${bs.color};opacity:0.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="Bloqueado: ${bs.nombre}${b.motivo?' — '+b.motivo:''}">🔒 ${bs.nombre}</div>`:'';}).join('');
         if(blqWeek){
           const blqStaff=getAllStaff().find(s=>s.id===blqWeek.staffId);
           const blqNombre=blqStaff?blqStaff.nombre:'';
@@ -4622,6 +4672,7 @@ function renderWeekCalendar(){
         const bBars=blockings.map(bl=>{const bs=getAllStaff().find(s=>s.id===bl.staffId);const bc=bs?bs.color:'#ffa94d';return`<div style="position:absolute;left:${blockings.indexOf(bl)*4}px;top:0;bottom:0;width:3px;background:${bc};opacity:0.35;border-radius:0 2px 2px 0" title="${bs?bs.nombre:''} en cita hasta ${bl.hf}"></div>`;}).join('');
         return`<td onclick="openNewCita('${ds}','${t}','')" style="border-right:1px solid var(--border);padding:2px;cursor:pointer;height:${rowH}px;vertical-align:top;overflow:hidden;position:relative;${isToday?'background:rgba(232,201,122,0.03)':''}" onmouseover="this.style.background='rgba(255,255,255,0.03)'" onmouseout="this.style.background='${isToday?'rgba(232,201,122,0.03)':''}'">
           ${bBars}
+          ${blqTags}
           ${cits.map(c=>{
             const idx=calCitas.indexOf(c);
             const p=patients.find(x=>String(x.id)===String(c.pid));
@@ -4809,6 +4860,16 @@ function saveCita(){
       },3000);
       return;
     }
+  }
+
+  // ⛔ BLOQUEO DE AGENDA — aplica a todos los usuarios (admin y recepción)
+  var blqCita = getBloqueo(sid, f, hi, hf || hi);
+  if(blqCita){
+    var bStaff = getAllStaff().find(function(s){ return String(s.id)===String(sid); });
+    showToast('⛔ Agenda bloqueada: '+(bStaff?bStaff.nombre:'profesional')+' · '+describeBloqueo(blqCita)+(blqCita.motivo?' — '+blqCita.motivo:''),'🔒');
+    document.getElementById('cita-hi').style.borderColor='#ff6b6b';
+    setTimeout(function(){ document.getElementById('cita-hi').style.borderColor=''; },3000);
+    return;
   }
 
   // ⛔ CONFLICT CHECK
