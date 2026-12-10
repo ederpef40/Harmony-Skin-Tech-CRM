@@ -1901,11 +1901,69 @@ function bloqueoAplicaFecha(b, fecha) {
 }
 
 // ¿El bloqueo b se cruza con el rango [hi, hf) en esa fecha? (hf vacío = solo el slot hi)
+// Slots de 30 min liberados puntualmente dentro de un bloqueo: "YYYY-MM-DD|HH:MM"
+function blqSlotKey(fecha, hora) { return fecha + '|' + hora; }
+function blqHoraSlot(hora) { const [h,m] = hora.split(':').map(Number); return String(h).padStart(2,'0') + ':' + (m < 30 ? '00' : '30'); }
+function blqSumar30(hora) { let [h,m] = hora.split(':').map(Number); m += 30; if(m >= 60){ h++; m -= 60; } return String(h).padStart(2,'0') + ':' + String(m).padStart(2,'0'); }
+
+function bloqueoCubreSlot(b, fecha, slot) {
+  if(b.tipo === 'horas' && !(slot >= blqHoraSlot(b.hi) && slot < b.hf)) return false;
+  return !(b.liberados || []).includes(blqSlotKey(fecha, slot));
+}
+
 function bloqueoCubre(b, fecha, hi, hf) {
   if(!bloqueoAplicaFecha(b, fecha)) return false;
-  if(b.tipo !== 'horas') return true; // dia / semana cubre todo el día
-  if(!hf || hf <= hi) return hi >= b.hi && hi < b.hf;
-  return hi < b.hf && hf > b.hi;
+  const ini = blqHoraSlot(hi);
+  if(!hf || hf <= hi) return bloqueoCubreSlot(b, fecha, ini);
+  for(let t = ini; t < hf; t = blqSumar30(t)) { if(bloqueoCubreSlot(b, fecha, t)) return true; }
+  return false;
+}
+
+// Liberar un rango de horarios [desde, hasta) en una fecha, en TODOS los bloqueos que lo cubren (incluso duplicados)
+async function liberarRangoBloqueo(staffId, fecha, desde, hasta) {
+  if(!isAdmin) { showToast('Solo un admin puede quitar bloqueos','🚫'); return; }
+  const ini = blqHoraSlot(desde);
+  const slots = [];
+  for(let t = ini; t < hasta; t = blqSumar30(t)) slots.push(t);
+  if(!slots.length) slots.push(ini);
+  const afectados = calBloqueos.filter(b => String(b.staffId) === String(staffId) && bloqueoAplicaFecha(b, fecha) && slots.some(t => bloqueoCubre(b, fecha, t)));
+  if(!afectados.length) return;
+  try {
+    for(const b of afectados) {
+      const liberados = [...new Set([...(b.liberados || []), ...slots.map(t => blqSlotKey(fecha, t))])];
+      await db.collection('bloqueos').doc(b._docId).update({ liberados });
+      b.liberados = liberados; // reflejo inmediato aunque el listener tarde
+    }
+    showToast(`Horario liberado: ${fecha} · ${ini}–${blqSumar30(slots[slots.length-1])}`, '🔓');
+    renderCalendar && renderCalendar();
+  } catch(e) { showToast('Error al desbloquear: ' + e.message, '⚠'); }
+}
+
+// Click de admin sobre un slot bloqueado: un horario, un rango ("de las 13 en adelante") o el bloqueo completo
+function clickSlotBloqueado(staffId, fecha, hora) {
+  const slot = blqHoraSlot(hora);
+  const blq = getBloqueo(staffId, fecha, slot);
+  if(!blq) return;
+  const staff = getAllStaff().find(s => String(s.id) === String(staffId));
+  const nombre = staff ? staff.nombre : '';
+  const finDefecto = blq.tipo === 'horas' ? blq.hf : '21:00';
+  const resp = prompt(
+    `Desbloquear ${nombre} · ${fecha} desde las ${slot}\n\n` +
+    `¿Hasta qué hora? (ej. ${blqSumar30(slot)} = solo esta media hora, ${finDefecto} = de aquí en adelante)\n` +
+    `Escribe TODO para quitar el bloqueo completo (${describeBloqueo(blq)})`,
+    finDefecto);
+  if(resp === null) return;
+  const r = resp.trim().toUpperCase();
+  if(r === 'TODO') {
+    calBloqueos.filter(b => String(b.staffId) === String(staffId) && bloqueoCubre(b, fecha, slot))
+      .forEach(b => deleteBloqueo(b._docId));
+    return;
+  }
+  const m = r.match(/^(\d{1,2})(?::(\d{2}))?$/);
+  if(!m) { showToast('Hora no válida. Usa el formato 17:00','⚠'); return; }
+  const hasta = String(Math.min(+m[1], 24)).padStart(2,'0') + ':' + (m[2] || '00');
+  if(hasta <= slot) { showToast('La hora final debe ser mayor a ' + slot,'⚠'); return; }
+  liberarRangoBloqueo(staffId, fecha, slot, hasta);
 }
 
 function getBloqueo(staffId, fecha, hora, horaFin) {
@@ -2001,8 +2059,11 @@ async function deleteBloqueo(docId) {
   if(!isAdmin) { showToast('Solo un admin puede quitar bloqueos','🚫'); return; }
   try {
     await db.collection('bloqueos').doc(docId).delete();
+    // Reflejo inmediato aunque el listener tarde o se haya caído
+    calBloqueos = calBloqueos.filter(b => b._docId !== docId);
     showToast('Bloqueo eliminado', '🔓');
     renderBloqueosList();
+    renderCalendar && renderCalendar();
   } catch(e) { showToast('Error: ' + e.message, '⚠'); }
 }
 
@@ -2027,6 +2088,7 @@ function renderBloqueosList() {
         <div style="font-size:12px;font-weight:600;color:${color}">${nombre}</div>
         <div style="font-size:12px;color:var(--text)">${rango}</div>
         ${b.motivo ? `<div style="font-size:11px;color:var(--muted)">${b.motivo}</div>` : ''}
+        ${(b.liberados||[]).length ? `<div style="font-size:10px;color:var(--muted)">Horarios liberados: ${b.liberados.map(k=>k.replace('|',' ')).join(', ')}</div>` : ''}
         ${vencido ? '<div style="font-size:10px;color:var(--muted)">Vencido</div>' : ''}
       </div>
       <button class="admin-only" onclick="deleteBloqueo('${b._docId}')" style="display:${isAdmin?'':'none'};background:rgba(255,107,107,0.1);color:var(--alert);border:1px solid rgba(255,107,107,0.25);border-radius:6px;padding:4px 10px;font-size:11px;cursor:pointer;font-family:'DM Sans',sans-serif;white-space:nowrap">🔓 Quitar</button>
@@ -4564,7 +4626,7 @@ function renderCalendar(){
       if(blq){
         const motivoTxt=blq.motivo?` — ${blq.motivo}`:'';
         const blqClick=isAdmin
-          ?`if(confirm('¿Quitar este bloqueo completo?\\n${s.nombre} · ${describeBloqueo(blq).replace(/'/g,'')}${blq.motivo?' — '+blq.motivo.replace(/'/g,''):''}'))deleteBloqueo('${blq._docId}')`
+          ?`clickSlotBloqueado('${s.id}','${ds}','${t}')`
           :`showToast('🔒 Bloqueado${motivoTxt.replace(/'/g,'')}','🚫')`;
         return`<div style="border-right:1px solid var(--border);min-height:${dsh?36:52}px;background:repeating-linear-gradient(45deg,rgba(255,107,107,0.06),rgba(255,107,107,0.06) 4px,transparent 4px,transparent 10px);cursor:${isAdmin?'pointer':'not-allowed'};position:relative;" onclick="${blqClick}" title="${isAdmin?'Click para desbloquear':'Bloqueado'+motivoTxt}">
           <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center"><span style="font-size:9px;color:var(--alert);opacity:0.6">${isAdmin?'🔓':'🔒'}</span></div>
