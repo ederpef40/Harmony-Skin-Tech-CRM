@@ -2180,6 +2180,8 @@ function initFirestoreListeners() {
     db.collection('bloqueos').onSnapshot(snap => {
       calBloqueos = snap.docs.map(d => ({...d.data(), _docId: d.id}));
       renderCalendar && renderCalendar();
+      // Si la ventana "Bloquear agenda" está abierta, refrescar su lista en vivo
+      if(document.getElementById('modal-bloquear')?.classList.contains('open')) renderBloqueosList();
     }, onError('bloqueos'))
   );
 
